@@ -2220,8 +2220,26 @@ def build_html(name, scores, total, sections, total_max, cfg, logo_b64, mascot_b
             <td class="sec-star">{stars}</td>
         </tr>"""
 
-    badge_html = "".join(
-        f'<div class="badge"><span class="badge-emoji">{e}</span><span class="badge-text">{l}</span></div>'
+    # 班级平均分对照行：让学生看到自己在班里的位置
+    avg_row_html = ""
+    if class_avg is not None:
+        diff = total - class_avg
+        if diff >= 1:
+            diff_txt, diff_color = f"高出 {diff:.1f} 分", "#2E7D32"
+        elif diff <= -1:
+            diff_txt, diff_color = f"低 {abs(diff):.1f} 分", "#EF6C00"
+        else:
+            diff_txt, diff_color = "基本持平", "#1565C0"
+        avg_rate = (class_avg / total_max * 100) if total_max > 0 else 0
+        avg_row_html = f"""
+                <tr class="avg-row">
+                    <td class="sec-name">班级平均</td>
+                    <td class="sec-score">{class_avg:.1f}<span class="max">/{total_max:g}</span></td>
+                    <td class="sec-rate">{avg_rate:.0f}%</td>
+                    <td class="sec-star" style="color:{diff_color};">{diff_txt}</td>
+                </tr>"""
+
+    badge_html = "".join(        f'<div class="badge"><span class="badge-emoji">{e}</span><span class="badge-text">{l}</span></div>'
         for e, l in badges
     )
     sug_html = "".join(f'<li><span class="sug-topic">{t}：</span>{a}</li>' for t, a in suggestions)
@@ -2256,6 +2274,11 @@ body {{ font-family:"PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif;
 .sec-star {{ color:#FFA726; letter-spacing:2px; }}
 .score-table tr:last-child td {{ border-bottom:none; }}
 .total-row td {{ background:#E1F5FE; font-weight:700; border-top:2px solid #42A5F5; }}
+.avg-row td {{ background:#F7FAFF; border-top:1px dashed #90CAF9; }}
+.avg-row .sec-name {{ font-size:14px; color:#1976D2; }}
+.avg-row .sec-score {{ font-size:16px; color:#1976D2; }}
+.avg-row .sec-rate {{ font-size:14px; color:#64B5F6; }}
+.avg-row .sec-star {{ font-size:13px; letter-spacing:0; font-weight:600; }}
 .badges {{ display:flex; flex-wrap:wrap; gap:12px; }}
 .badge {{ background:linear-gradient(135deg,#FFF3E0,#FFE0B2); border:1.5px solid #FFB74D; border-radius:20px; padding:8px 18px; display:flex; align-items:center; gap:6px; box-shadow:0 2px 8px rgba(255,167,38,0.2); }}
 .badge-emoji {{ font-size:18px; }}
@@ -2305,7 +2328,7 @@ body {{ font-family:"PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif;
                     <td class="sec-score" style="font-size:20px;">{total:g}<span class="max">/{total_max:g}</span></td>
                     <td class="sec-rate">{(total/total_max*100) if total_max > 0 else 0:.0f}%</td>
                     <td class="sec-star">{star_rating(total, total_max)}</td>
-                </tr>
+                </tr>{avg_row_html}
             </table>
         </div>
         <div class="section">
