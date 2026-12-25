@@ -109,6 +109,7 @@ def parse_headers(headers):
     score_indices = []
     name_idx = None
     total_idx = None
+    class_idx = None
     for i, h in enumerate(headers):
         h = str(h) if h else ""
         h_strip = h.strip()
@@ -118,6 +119,11 @@ def parse_headers(headers):
         if any(k in h_strip for k in ("姓名", "名字", "学生")) or \
            h_strip.lower() in ("name", "student"):
             name_idx = i
+            continue
+        # 班级列（宽松匹配：表头含「班级/班别/班号/所在班」）
+        if any(k in h_strip for k in ("班级", "班别", "班号", "所在班")) or \
+           h_strip.lower() in ("class", "classname"):
+            class_idx = i
             continue
         # 总分列（宽松匹配：表头含「总分/合计/total」即识别）
         h_clean = re.sub(r"\s*[（(].*?[)）]", "", h).strip()
@@ -172,7 +178,7 @@ def parse_headers(headers):
         if name:
             sections.append((name, max_score))
             score_indices.append(i)
-    return sections, score_indices, name_idx, total_idx
+    return sections, score_indices, name_idx, total_idx, class_idx
 
 
 def infer_max_from_column(values):
@@ -279,12 +285,13 @@ def ocr_image_to_rows(path):
     return rows
 
 
-def load_excel(path):
+def load_excel(path, with_classes=False):
     """返回 (students, sections)
     students = [(姓名, {板块: 得分}, 总分), ...]
     sections  = [(板块名, 满分), ...]
     宽松策略：表头没有满分时，从该列数据取最大值作为满分。
     支持 .xlsx / .xls / .csv（含 GBK/UTF-8 自动检测）/ 图片（.png/.jpg/.jpeg 用 OCR）
+    with_classes=True 时额外返回 {姓名: 班级}，表格中有「班级」列才会识别。
     """
     import csv as csv_mod
     lower = path.lower()
@@ -305,23 +312,24 @@ def load_excel(path):
             except (UnicodeDecodeError, Exception):
                 continue
         if not text_rows:
-            return [], []
+            return ([], [], {}) if with_classes else ([], [])
         rows = text_rows
     else:
         wb = openpyxl.load_workbook(path, data_only=True)
         ws = wb[wb.sheetnames[0]]
         rows = list(ws.iter_rows(values_only=True))
     if not rows:
-        return [], []
+        return ([], [], {}) if with_classes else ([], [])
 
     headers = [str(h) if h else "" for h in rows[0]]
-    sections, score_indices, name_idx, total_idx = parse_headers(headers)
+    sections, score_indices, name_idx, total_idx, class_idx = parse_headers(headers)
 
     if name_idx is None:
         # 没有明确姓名列时，默认第 0 列
         name_idx = 0
 
     students = []
+    class_of = {}
     for row in rows[1:]:
         # 跳过完全空行
         if not any(c not in (None, "", " ") for c in row):
@@ -329,6 +337,9 @@ def load_excel(path):
         name = row[name_idx] if name_idx < len(row) else None
         if not name or str(name).strip() == "":
             continue
+        name = str(name).strip()
+        if class_idx is not None and class_idx < len(row) and row[class_idx] not in (None, "", " "):
+            class_of[name] = str(row[class_idx]).strip()
         scores = {}
         for sec_idx, col_idx in enumerate(score_indices):
             if col_idx < len(row):
@@ -347,7 +358,7 @@ def load_excel(path):
         else:
             total = sum(scores.values())
 
-        students.append((str(name).strip(), scores, total))
+        students.append((name, scores, total))
 
     # 对表头没有满分的板块，从数据推断
     for sec_idx, (name, max_score) in enumerate(sections):
@@ -356,7 +367,23 @@ def load_excel(path):
             inferred = infer_max_from_column(col_values)
             sections[sec_idx] = (name, inferred)
 
+    if with_classes:
+        return students, sections, class_of
     return students, sections
+
+
+def build_class_avg_map(students, class_of):
+    """按学生所在班计算平均分，返回 {姓名: (班级名, 本班平均分)}。
+    表格里没有「班级」列时，整个成绩表视为一个班。
+    """
+    groups = {}
+    for name, _, total in students:
+        cls = class_of.get(name) or ""
+        groups.setdefault(cls, []).append(total)
+
+    avg_by_class = {cls: (sum(v) / len(v) if v else 0) for cls, v in groups.items()}
+    return {name: (class_of.get(name) or "", avg_by_class[class_of.get(name) or ""])
+            for name, _, _ in students}
 
 
 def load_default_advice():
@@ -2184,10 +2211,11 @@ def get_section_color(sec_name):
 #  HTML 报告模板
 # ============================================================
 def build_html(name, scores, total, sections, total_max, cfg, logo_b64, mascot_b64, edited=None,
-               class_avg=None):
+               class_avg=None, student_class=""):
     """生成报告 HTML。
     edited: 可选 dict，覆盖默认生成的内容。支持字段：
         overall / teacher_msg / teacher_quote / suggestions(list of [topic, advice])
+    class_avg: 该生所在班的平均分；student_class: 班级名（用于标签展示）
     """
     test_name = cfg["test_name"]
     semester = cfg["semester"]
@@ -2231,9 +2259,10 @@ def build_html(name, scores, total, sections, total_max, cfg, logo_b64, mascot_b
         else:
             diff_txt, diff_color = "基本持平", "#1565C0"
         avg_rate = (class_avg / total_max * 100) if total_max > 0 else 0
+        avg_label = f"{student_class}平均" if student_class else "班级平均"
         avg_row_html = f"""
                 <tr class="avg-row">
-                    <td class="sec-name">班级平均</td>
+                    <td class="sec-name">{avg_label}</td>
                     <td class="sec-score">{class_avg:.1f}<span class="max">/{total_max:g}</span></td>
                     <td class="sec-rate">{avg_rate:.0f}%</td>
                     <td class="sec-star" style="color:{diff_color};">{diff_txt}</td>
@@ -2360,13 +2389,14 @@ body {{ font-family:"PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif;
 #  报告生成
 # ============================================================
 def generate_reports(students, sections, cfg, logo_b64, mascot_b64, output_dir, edited_map=None,
-                     progress=None):
+                     progress=None, class_of=None):
     """用 Playwright 逐个生成报告图片，返回文件名列表。
     edited_map: 可选 {学生姓名: {overall/teacher_msg/teacher_quote/suggestions}}，覆盖默认内容。
     progress: 可选回调 (已完成数, 总数, 当前学生姓名)，用于前端轮询进度。
+    class_of: 可选 {姓名: 班级}，用于按班计算平均分。
     """
     total_max = sum(m for _, m in sections)
-    class_avg = sum(t for _, _, t in students) / len(students) if students else None
+    avg_map = build_class_avg_map(students, class_of or {})
     edited_map = edited_map or {}
     generated = []
     total = len(students)
@@ -2395,8 +2425,9 @@ def generate_reports(students, sections, cfg, logo_b64, mascot_b64, output_dir, 
                     page = browser.new_page(viewport={"width": 880, "height": 1200})
 
                 edited = edited_map.get(name, {})
+                stu_class, stu_avg = avg_map.get(name, ("", None))
                 html = build_html(name, scores, total_score, sections, total_max, cfg, logo_b64, mascot_b64,
-                                  edited=edited, class_avg=class_avg)
+                                  edited=edited, class_avg=stu_avg, student_class=stu_class)
 
                 # 直接设置页面内容（避免中文路径问题）
                 page.set_content(html, wait_until="load")
@@ -2463,7 +2494,7 @@ def analyze():
     f.save(tmp_path)
 
     try:
-        students, sections = load_excel(tmp_path)
+        students, sections, class_of = load_excel(tmp_path, with_classes=True)
         default_advice = load_default_advice()
 
         section_info = []
@@ -2477,13 +2508,21 @@ def analyze():
             })
 
         total_max = sum(m for _, m in sections)
+        avg_map = build_class_avg_map(students, class_of)
+        class_avg_map = {}
+        for cls, avg in avg_map.values():
+            if cls and cls not in class_avg_map:
+                class_avg_map[cls] = round(avg, 1)
         return jsonify({
             "ok": True,
             "file_id": os.path.basename(tmp_path),
             "sections": section_info,
             "total_max": total_max,
             "student_count": len(students),
-            "students": [{"name": n, "total": t} for n, _, t in students],
+            "classes": sorted(class_avg_map),
+            "class_avg": class_avg_map,
+            "students": [{"name": n, "total": t, "class": class_of.get(n, "")}
+                         for n, _, t in students],
         })
     except Exception as e:
         return jsonify({"error": f"解析失败: {str(e)}"}), 500
@@ -2574,7 +2613,7 @@ def preview():
 
     # 解析 Excel
     try:
-        students, sections = load_excel(excel_path)
+        students, sections, class_of = load_excel(excel_path, with_classes=True)
     except Exception as e:
         return render_template("index.html", error=f"Excel 解析失败: {str(e)}", default_advice=load_default_advice())
 
@@ -2583,15 +2622,16 @@ def preview():
 
     # 生成每位学生的文本内容（不渲染图片，只生成文字）
     total_max = sum(m for _, m in sections)
-    class_avg = sum(t for _, _, t in students) / len(students) if students else None
+    avg_map = build_class_avg_map(students, class_of)
     student_contents = []
     for name, scores, total in students:
+        stu_class, stu_avg = avg_map.get(name, ("", None))
         overall = gen_overall_eval(name, total, total_max, scores, sections, cfg["test_name"])
         badges = gen_badges(scores, sections)
         suggestions = gen_suggestions(scores, sections, cfg["section_advice"])
         t_msg, t_quote = gen_teacher_msg(name, total, total_max, scores=scores,
                                          sections=sections, test_name=cfg["test_name"],
-                                         english_quote=True, class_avg=class_avg)
+                                         english_quote=True, class_avg=stu_avg)
 
         score_detail = []
         for sec_name, max_score in sections:
@@ -2750,7 +2790,7 @@ def generate():
 
     # 解析 Excel
     try:
-        students, sections = load_excel(excel_path)
+        students, sections, class_of = load_excel(excel_path, with_classes=True)
     except Exception as e:
         return fail(f"Excel 解析失败: {str(e)}")
 
@@ -2800,7 +2840,7 @@ def generate():
         try:
             with GENERATION_LOCK:
                 generated = generate_reports(students, sections, cfg, logo_b64, mascot_b64, run_dir,
-                                            edited_map=edited_map, progress=_progress)
+                                            edited_map=edited_map, progress=_progress, class_of=class_of)
             job["reports"] = generated
             with open(os.path.join(run_dir, "job.json"), "w", encoding="utf-8") as f:
                 json.dump({"reports": generated, "total_max": total_max, "cfg": cfg}, f, ensure_ascii=False)
