@@ -129,6 +129,8 @@ textarea:focus { outline: none; border-color: #42A5F5; }
   <div class="footer">飞扬精准自学 · 测评反馈报告生成器</div>
 </div>
 
+<div id="saveTip" style="position:fixed;right:18px;bottom:18px;background:#1565C0;color:#fff;padding:9px 16px;border-radius:20px;font-size:13px;box-shadow:0 4px 14px rgba(21,101,192,.35);opacity:0;transition:opacity .3s;pointer-events:none;z-index:9999;">✓ 编辑内容已自动保存</div>
+
 <script>
 // 原始表单数据（从后端传入，确认生成时回传给 /generate）
 const FORM_DATA = {{ form_data|tojson }};
@@ -202,6 +204,88 @@ function collectEditedContent() {
   return map;
 }
 
+// ===== 编辑内容自动保存到本机浏览器，页面出错/休眠/误关都能找回 =====
+const DRAFT_KEY = 'report_draft_' + (FORM_DATA.draft_key || 'default');
+let draftTimer = null;
+
+function showSaveTip() {
+  const tip = document.getElementById('saveTip');
+  if (!tip) return;
+  tip.style.opacity = '1';
+  clearTimeout(showSaveTip._t);
+  showSaveTip._t = setTimeout(() => { tip.style.opacity = '0'; }, 1400);
+}
+
+function saveDraftNow() {
+  try {
+    localStorage.setItem(DRAFT_KEY, JSON.stringify({ savedAt: Date.now(), data: collectEditedContent() }));
+    showSaveTip();
+  } catch (e) { /* 浏览器禁用存储时静默跳过 */ }
+}
+
+function scheduleSave() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(saveDraftNow, 600);
+}
+
+document.addEventListener('input', e => {
+  if (e.target.matches && e.target.matches('textarea[data-field], input[data-field]')) scheduleSave();
+});
+
+function applyDraft(map) {
+  let n = 0;
+  ['overall', 'teacher_msg', 'teacher_quote'].forEach(field => {
+    document.querySelectorAll('textarea[data-field="' + field + '"]').forEach(t => {
+      const v = map[t.dataset.name] && map[t.dataset.name][field];
+      if (typeof v === 'string' && v !== t.value) { t.value = v; n++; }
+    });
+  });
+  document.querySelectorAll('input[data-field="sug-topic"]').forEach(inp => {
+    const d = map[inp.dataset.name];
+    const s = d && d.suggestions && d.suggestions[inp.dataset.idx];
+    if (s && typeof s[0] === 'string' && s[0] !== inp.value) { inp.value = s[0]; n++; }
+  });
+  document.querySelectorAll('textarea[data-field="sug-advice"]').forEach(t => {
+    const d = map[t.dataset.name];
+    const s = d && d.suggestions && d.suggestions[t.dataset.idx];
+    if (s && typeof s[1] === 'string' && s[1] !== t.value) { t.value = s[1]; n++; }
+  });
+  return n;
+}
+
+window.addEventListener('load', () => {
+  // 定时保活：老师编辑期间服务器不休眠，上传的成绩表就不会被清空
+  let alive = true;
+  setInterval(() => {
+    fetch('/ping', { cache: 'no-store' })
+      .then(r => { alive = r.ok; })
+      .catch(() => { alive = false; });
+    if (!alive) {
+      const tip = document.getElementById('saveTip');
+      if (tip) {
+        tip.textContent = '⚠ 与服务器连接中断，编辑内容已存本机';
+        tip.style.background = '#C62828';
+        tip.style.opacity = '1';
+      }
+    }
+  }, 4 * 60 * 1000);
+
+  let raw = null;
+  try { raw = localStorage.getItem(DRAFT_KEY); } catch (e) { return; }
+  if (!raw) return;
+  let d;
+  try { d = JSON.parse(raw); } catch (e) { return; }
+  if (!d || !d.data) return;
+
+  const when = new Date(d.savedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const total = Object.keys(d.data).length;
+  if (confirm('检测到 ' + when + ' 自动保存的编辑内容（' + total + ' 位学生）。\n\n'
+            + '点“确定”恢复上次修改的内容；点“取消”使用这次新生成的内容。')) {
+    const n = applyDraft(d.data);
+    alert('已恢复 ' + n + ' 处修改。请检查一遍再点生成。');
+  }
+});
+
 function submitGenerate() {
   const editedMap = collectEditedContent();
 
@@ -219,22 +303,56 @@ function submitGenerate() {
   if (LOGO_PATH) formData.append('logo_path', LOGO_PATH);
   if (MASCOT_PATH) formData.append('mascot_path', MASCOT_PATH);
 
+  // 提交前先把当前编辑内容落盘到本地，任何意外都能找回
+  saveDraftNow();
+
   // 锁定按钮 + 显示加载
-  document.querySelectorAll('.btn-primary').forEach(b => b.disabled = true);
+  const btns = document.querySelectorAll('.btn-primary');
+  btns.forEach(b => b.disabled = true);
   document.getElementById('genLoading').classList.add('show');
   window.scrollTo({ top: 0, behavior: 'smooth' });
 
-  fetch('/generate', { method: 'POST', body: formData })
-    .then(r => r.text())
-    .then(html => {
+  function unlock() {
+    document.getElementById('genLoading').classList.remove('show');
+    btns.forEach(b => b.disabled = false);
+  }
+
+  fetch('/generate', { method: 'POST', body: formData, headers: { 'X-Requested-With': 'fetch' } })
+    .then(async r => {
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+
+      // 后端出错时返回 JSON：只弹提示，绝不覆盖当前页面
+      if (ct.indexOf('json') !== -1) {
+        const j = await r.json().catch(() => ({}));
+        unlock();
+        alert('没有生成成功，你改的内容都还在原处。\n\n原因：' + (j.error || '未知错误'));
+        return;
+      }
+
+      if (!r.ok) {
+        unlock();
+        alert('生成请求失败（HTTP ' + r.status + '），你改的内容都还在原处，请稍后重试。');
+        return;
+      }
+
+      const html = await r.text();
+      // 双保险：只有确实是生成进度页才替换页面
+      if (html.indexOf('RUN_ID') === -1) {
+        unlock();
+        alert('生成没有正常启动，你改的内容都还在原处。请稍后再点一次“确认生成报告”。');
+        return;
+      }
+
+      // 确认进入生成流程后才清除本地草稿
+      try { localStorage.removeItem(DRAFT_KEY); } catch (e) {}
       document.open();
       document.write(html);
       document.close();
     })
     .catch(err => {
-      document.getElementById('genLoading').classList.remove('show');
-      document.querySelectorAll('.btn-primary').forEach(b => b.disabled = false);
-      alert('生成失败: ' + err.message);
+      unlock();
+      alert('网络中断了（' + err.message + '）。你改的内容已自动保存在这台电脑的浏览器里，'
+            + '重新上传同样的班级后会提示恢复。');
     });
 }
 </script>

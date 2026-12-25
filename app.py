@@ -30,7 +30,7 @@ app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50MB max upload
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # 预览页版本号：升级分析逻辑后修改，旧预览页提交时会被拒绝，避免旧内容覆盖新结果
-APP_VERSION = "2026-10-28-1"
+APP_VERSION = "2026-12-25-1"
 
 # 报告生成任务（run_id -> 进度信息），用于前端轮询
 JOBS = {}
@@ -2593,6 +2593,9 @@ def preview():
             "scores": score_detail,
         })
 
+    # 草稿标识：只跟学生名单有关，重新上传同一个班也能找回上次的编辑内容
+    draft_key = hashlib.md5("|".join(s["name"] for s in student_contents).encode("utf-8")).hexdigest()[:16]
+
     # 把原始表单数据传给 preview.html，确认生成时一起转发到 /generate
     form_data = {
         "file_id": os.path.basename(excel_path),
@@ -2604,6 +2607,7 @@ def preview():
         "date": request.form.get("date", "auto"),
         "section_advice": advice_json,
         "app_version": APP_VERSION,
+        "draft_key": draft_key,
     }
 
     # 处理上传的 logo/mascot（保存为临时文件，确认生成时再读取）
@@ -2629,6 +2633,14 @@ def preview():
 @app.route("/generate", methods=["POST"])
 def generate():
     """生成全部报告"""
+    # 预览页用 fetch 提交：出错时必须返回 JSON，不能让前端用 document.write 把预览页覆盖掉
+    is_fetch = request.headers.get("X-Requested-With") == "fetch"
+
+    def fail(msg, code=400):
+        if is_fetch:
+            return jsonify({"ok": False, "error": msg}), code
+        return render_template("index.html", error=msg, default_advice=load_default_advice())
+
     # 获取表单数据
     file_id = request.form.get("file_id", "")
     excel_path = os.path.join(UPLOAD_DIR, file_id)
@@ -2643,7 +2655,9 @@ def generate():
             excel_path = os.path.join(UPLOAD_DIR, f"direct_{datetime.now().strftime('%H%M%S')}{ext}")
             f.save(excel_path)
         else:
-            return render_template("index.html", error="请先上传成绩表文件（Excel 或 CSV）", default_advice=load_default_advice())
+            return fail("服务器在你编辑期间休眠了，之前上传的成绩表已被清空。"
+                        "你改过的内容已经自动存在这台电脑的浏览器里，"
+                        "请回到首页重新上传同一份成绩表和试卷，进入预览页后会自动提示恢复。")
 
     # 基本配置
     date_val = request.form.get("date", "auto")
@@ -2715,10 +2729,10 @@ def generate():
     try:
         students, sections = load_excel(excel_path)
     except Exception as e:
-        return render_template("index.html", error=f"Excel 解析失败: {str(e)}", default_advice=load_default_advice())
+        return fail(f"Excel 解析失败: {str(e)}")
 
     if not students:
-        return render_template("index.html", error="Excel 中没有找到学生数据", default_advice=load_default_advice())
+        return fail("Excel 中没有找到学生数据")
 
     # 用户编辑后的内容（来自预览页）
     edited_map = {}
@@ -2726,10 +2740,8 @@ def generate():
     # 预览页版本校验：旧预览页里的文本是旧逻辑生成的，提交会覆盖新分析结果
     preview_version = request.form.get("app_version", "")
     if edited_json and preview_version != APP_VERSION:
-        return render_template(
-            "index.html",
-            error="你打开的是旧版本预览页，里面的考点和寄语都是旧的。请重新上传成绩表和试卷 PDF，生成新的预览后再导出。",
-            default_advice=load_default_advice())
+        return fail("你打开的是旧版本预览页，里面的考点和寄语都是旧的。请重新上传成绩表和试卷 PDF，生成新的预览后再导出。"
+                    "（你改过的内容已自动保存在浏览器里，新预览页会提示恢复）")
     if edited_json:
         try:
             edited_map = json.loads(edited_json)
@@ -2779,6 +2791,12 @@ def generate():
     threading.Thread(target=_run, daemon=True).start()
 
     return render_template("generating.html", run_id=run_id, total=len(students))
+
+
+@app.route("/ping")
+def ping():
+    """预览页定时调用，防止云平台在老师编辑期间休眠从而导致上传文件被清空"""
+    return jsonify({"ok": True})
 
 
 @app.route("/progress/<run_id>")
