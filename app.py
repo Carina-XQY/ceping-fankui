@@ -2654,6 +2654,21 @@ def preview():
             "teacher_msg": t_msg,
             "teacher_quote": t_quote,
             "scores": score_detail,
+            "class_name": stu_class,
+            "class_avg": round(stu_avg, 1) if stu_avg is not None else None,
+            "class_diff": round(total - stu_avg, 1) if stu_avg is not None else None,
+        })
+
+    # 各班人数与平均分汇总，供预览页顶部核对
+    class_summary = []
+    _group = {}
+    for name, _, tot in students:
+        _group.setdefault(class_of.get(name) or "", []).append(tot)
+    for cls, vals in sorted(_group.items()):
+        class_summary.append({
+            "name": cls or "未填班级",
+            "count": len(vals),
+            "avg": round(sum(vals) / len(vals), 1),
         })
 
     # 草稿标识：只跟学生名单有关，重新上传同一个班也能找回上次的编辑内容
@@ -2689,6 +2704,7 @@ def preview():
                           cfg=cfg,
                           form_data=form_data,
                           total_max=total_max,
+                          class_summary=class_summary,
                           logo_path=logo_path,
                           mascot_path=mascot_path)
 
